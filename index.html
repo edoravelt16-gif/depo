@@ -739,7 +739,50 @@
             };
         }
 
-        // Import / Read directly from Google Spreadsheet Share Link dengan fitur Merge / Smart Sync
+        // Helper untuk fetch dengan batas waktu (Timeout) agar tidak menggantung lama di Tab Huawei / Mobile
+        async function fetchWithTimeout(resource, timeoutMs = 8000) {
+            const controller = new AbortController();
+            const id = setTimeout(() => controller.abort(), timeoutMs);
+            try {
+                const response = await fetch(resource, { signal: controller.signal, cache: 'no-store' });
+                clearTimeout(id);
+                if (!response.ok) throw new Error(`HTTP ${response.status}`);
+                const text = await response.text();
+                // Pastikan hasil bukan halaman HTML login/error Google atau error proxy
+                if (!text || text.trim().startsWith('<!DOCTYPE') || text.trim().startsWith('<html')) {
+                    throw new Error("Respons bukan data TSV valid");
+                }
+                return text;
+            } catch (err) {
+                clearTimeout(id);
+                throw err;
+            }
+        }
+
+        // Ambil judul asli spreadsheet di latar belakang tanpa memperlambat muat data utama
+        async function fetchSpreadsheetTitleAsync(inputUrl) {
+            try {
+                const htmlProxyUrl = `https://api.allorigins.win/raw?url=${encodeURIComponent(inputUrl)}`;
+                const controller = new AbortController();
+                setTimeout(() => controller.abort(), 5000);
+                const htmlRes = await fetch(htmlProxyUrl, { signal: controller.signal });
+                if (htmlRes.ok) {
+                    const htmlText = await htmlRes.text();
+                    const titleMatch = htmlText.match(/<title>([^<]+)<\/title>/);
+                    if (titleMatch && titleMatch[1]) {
+                        let cleanTitle = titleMatch[1].replace(/ - Google Sheets/i, "").trim();
+                        if (cleanTitle && !cleanTitle.toLowerCase().includes("google")) {
+                            currentSpreadsheetTitle = cleanTitle.replace(/[\/\\?%*:|"<>]/g, '_');
+                            localStorage.setItem('cargo_expedisi_title', currentSpreadsheetTitle);
+                        }
+                    }
+                }
+            } catch (e) {
+                // Abaikan jika gagal mengambil judul web
+            }
+        }
+
+        // Import / Read directly from Google Spreadsheet Share Link dengan jalur paralel cepat
         async function loadFromSpreadsheetLink(isSyncMode = false) {
             const inputUrl = document.getElementById('gspreadsheet-url').value.trim();
             if (!inputUrl) {
@@ -756,67 +799,26 @@
                 return;
             }
 
-            // Coba ambil nama asli spreadsheet dari halaman publik Google Docs
-            try {
-                const htmlProxyUrl = `https://api.allorigins.win/raw?url=${encodeURIComponent(inputUrl)}`;
-                const htmlRes = await fetch(htmlProxyUrl);
-                if (htmlRes.ok) {
-                    const htmlText = await htmlRes.text();
-                    const titleMatch = htmlText.match(/<title>([^<]+)<\/title>/);
-                    if (titleMatch && titleMatch[1]) {
-                        // Biasanya judul berformat "Nama File - Google Sheets"
-                        let cleanTitle = titleMatch[1].replace(/ - Google Sheets/i, "").trim();
-                        if (cleanTitle) {
-                            currentSpreadsheetTitle = cleanTitle.replace(/[\/\\?%*:|"<>]/g, '_'); // Bersihkan karakter ilegal nama file
-                        }
-                    }
-                }
-            } catch (e) {
-                console.log("Gagal membaca judul web spreadsheet, menggunakan default", e);
-            }
+            // Ekstrak gid jika link mengarah ke tab sheet tertentu
+            const gidMatch = inputUrl.match(/[#&?]gid=([0-9]+)/);
+            const gidParam = gidMatch && gidMatch[1] ? `&gid=${gidMatch[1]}` : "";
 
-            // Gunakan format tsv/csv dengan raw strings
-            const csvUrl = `https://docs.google.com/spreadsheets/d/${sheetId}/export?format=tsv`;
-            showToast(isSyncMode ? "Menyinkronkan penambahan & pengurangan data..." : "Mengunduh data dari Google Sheets...", "info");
+            // Jalankan pengambilan judul di latar belakang (non-blocking)
+            fetchSpreadsheetTitleAsync(inputUrl);
+
+            const tsvUrl = `https://docs.google.com/spreadsheets/d/${sheetId}/export?format=tsv${gidParam}`;
+            showToast(isSyncMode ? "Menyinkronkan data terbaru..." : "Mengunduh data dari Google Sheets...", "info");
 
             try {
-                let tsvText = "";
-                
-                // Coba fetch direct terlebih dahulu
-                try {
-                    const response = await fetch(csvUrl);
-                    if (response.ok) {
-                        tsvText = await response.text();
-                    }
-                } catch (e) {
-                    console.log("Direct fetch blocked by CORS, trying fallback proxy...", e);
-                }
+                // Jalankan beberapa jalur pengambilan secara paralel (siapa paling cepat dia menang)
+                const fetchCandidates = [
+                    fetchWithTimeout(tsvUrl, 7000),
+                    fetchWithTimeout(`https://corsproxy.io/?${encodeURIComponent(tsvUrl)}`, 9000),
+                    fetchWithTimeout(`https://api.allorigins.win/raw?url=${encodeURIComponent(tsvUrl)}`, 10000),
+                    fetchWithTimeout(`https://api.codetabs.com/v1/proxy?quest=${encodeURIComponent(tsvUrl)}`, 10000)
+                ];
 
-                // Fallback 1: corsproxy.io jika direct fetch diblokir CORS browser
-                if (!tsvText) {
-                    try {
-                        const proxyUrl1 = `https://corsproxy.io/?${encodeURIComponent(csvUrl)}`;
-                        const response1 = await fetch(proxyUrl1);
-                        if (response1.ok) {
-                            tsvText = await response1.text();
-                        }
-                    } catch (e) {
-                        console.log("Proxy 1 failed, trying proxy 2...", e);
-                    }
-                }
-
-                // Fallback 2: allorigins proxy
-                if (!tsvText) {
-                    const proxyUrl2 = `https://api.allorigins.win/raw?url=${encodeURIComponent(csvUrl)}`;
-                    const response2 = await fetch(proxyUrl2);
-                    if (response2.ok) {
-                        tsvText = await response2.text();
-                    }
-                }
-
-                if (!tsvText) {
-                    throw new Error("Gagal mengambil data. Pastikan spreadsheet di-set 'Anyone with the link can view' (Siapa saja yang memiliki link dapat melihat)");
-                }
+                const tsvText = await Promise.any(fetchCandidates);
 
                 const workbook = XLSX.read(tsvText, { type: 'string', raw: true });
                 const sheetName = workbook.SheetNames[0];
@@ -891,8 +893,8 @@
                 renderTable();
                 updateViewMode();
             } catch (err) {
-                console.error(err);
-                showToast(err.message || "Gagal memuat link Spreadsheet", "error");
+                console.error("Semua jalur fetch gagal:", err);
+                showToast("Koneksi lambat / gagal menarik data. Pastikan internet stabil & akses link 'Anyone with the link'.", "error");
             }
         }
 
