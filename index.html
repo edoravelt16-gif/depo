@@ -740,32 +740,49 @@
         }
 
         // Helper untuk fetch dengan batas waktu (Timeout) agar tidak menggantung lama di Tab Huawei / Mobile
-        async function fetchWithTimeout(resource, timeoutMs = 8000) {
-            const controller = new AbortController();
-            const id = setTimeout(() => controller.abort(), timeoutMs);
+        async function fetchWithTimeout(resource, timeoutMs = 12000) {
+            const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+            const id = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
             try {
-                const response = await fetch(resource, { signal: controller.signal, cache: 'no-store' });
-                clearTimeout(id);
+                const fetchOpts = controller ? { signal: controller.signal } : {};
+                const response = await fetch(resource, fetchOpts);
+                if (id) clearTimeout(id);
                 if (!response.ok) throw new Error(`HTTP ${response.status}`);
                 const text = await response.text();
                 // Pastikan hasil bukan halaman HTML login/error Google atau error proxy
                 if (!text || text.trim().startsWith('<!DOCTYPE') || text.trim().startsWith('<html')) {
-                    throw new Error("Respons bukan data TSV valid");
+                    throw new Error("Respons bukan data valid");
                 }
                 return text;
             } catch (err) {
-                clearTimeout(id);
+                if (id) clearTimeout(id);
                 throw err;
             }
+        }
+
+        // Pengganti Promise.any yang 100% kompatibel dengan Huawei Browser / WebView lama
+        function firstSuccessfulPromise(promises) {
+            return new Promise((resolve, reject) => {
+                let rejectedCount = 0;
+                const total = promises.length;
+                if (total === 0) return reject(new Error("Tidak ada sumber data"));
+
+                promises.forEach(p => {
+                    Promise.resolve(p).then(resolve).catch(() => {
+                        rejectedCount++;
+                        if (rejectedCount === total) {
+                            reject(new Error("Semua jalur pengambilan data gagal"));
+                        }
+                    });
+                });
+            });
         }
 
         // Ambil judul asli spreadsheet di latar belakang tanpa memperlambat muat data utama
         async function fetchSpreadsheetTitleAsync(inputUrl) {
             try {
                 const htmlProxyUrl = `https://api.allorigins.win/raw?url=${encodeURIComponent(inputUrl)}`;
-                const controller = new AbortController();
-                setTimeout(() => controller.abort(), 5000);
-                const htmlRes = await fetch(htmlProxyUrl, { signal: controller.signal });
+                const htmlRes = await fetch(htmlProxyUrl);
                 if (htmlRes.ok) {
                     const htmlText = await htmlRes.text();
                     const titleMatch = htmlText.match(/<title>([^<]+)<\/title>/);
@@ -782,7 +799,7 @@
             }
         }
 
-        // Import / Read directly from Google Spreadsheet Share Link dengan jalur paralel cepat
+        // Import / Read directly from Google Spreadsheet Share Link (Kompatibel Penuh dengan Tab Huawei)
         async function loadFromSpreadsheetLink(isSyncMode = false) {
             const inputUrl = document.getElementById('gspreadsheet-url').value.trim();
             if (!inputUrl) {
@@ -806,21 +823,25 @@
             // Jalankan pengambilan judul di latar belakang (non-blocking)
             fetchSpreadsheetTitleAsync(inputUrl);
 
+            // Jalur 1: Google Visualization API (CORS-friendly & paling cepat di Huawei Browser tanpa proxy)
+            const gvizCsvUrl = `https://docs.google.com/spreadsheets/d/${sheetId}/gviz/tq?tqx=out:csv${gidParam}`;
+            // Jalur 2: Google Export TSV standar & Proxy cadangan
             const tsvUrl = `https://docs.google.com/spreadsheets/d/${sheetId}/export?format=tsv${gidParam}`;
+
             showToast(isSyncMode ? "Menyinkronkan data terbaru..." : "Mengunduh data dari Google Sheets...", "info");
 
             try {
-                // Jalankan beberapa jalur pengambilan secara paralel (siapa paling cepat dia menang)
+                // Jalankan jalur paralel menggunakan helper kompatibel browser lama
                 const fetchCandidates = [
-                    fetchWithTimeout(tsvUrl, 7000),
-                    fetchWithTimeout(`https://corsproxy.io/?${encodeURIComponent(tsvUrl)}`, 9000),
-                    fetchWithTimeout(`https://api.allorigins.win/raw?url=${encodeURIComponent(tsvUrl)}`, 10000),
-                    fetchWithTimeout(`https://api.codetabs.com/v1/proxy?quest=${encodeURIComponent(tsvUrl)}`, 10000)
+                    fetchWithTimeout(gvizCsvUrl, 10000),
+                    fetchWithTimeout(tsvUrl, 10000),
+                    fetchWithTimeout(`https://api.allorigins.win/raw?url=${encodeURIComponent(tsvUrl)}`, 12000),
+                    fetchWithTimeout(`https://corsproxy.io/?${encodeURIComponent(tsvUrl)}`, 12000)
                 ];
 
-                const tsvText = await Promise.any(fetchCandidates);
+                const sheetText = await firstSuccessfulPromise(fetchCandidates);
 
-                const workbook = XLSX.read(tsvText, { type: 'string', raw: true });
+                const workbook = XLSX.read(sheetText, { type: 'string', raw: true });
                 const sheetName = workbook.SheetNames[0];
                 const rawJson = XLSX.utils.sheet_to_json(workbook.Sheets[sheetName], { defval: "", raw: true });
 
